@@ -9,3 +9,4 @@ print(average(calculate_total(200,2)),2)
 print("bye")
 #todo : complete this task
 #FIXME: review this function
+#added upper()
