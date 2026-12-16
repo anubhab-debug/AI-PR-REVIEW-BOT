@@ -1,10 +1,12 @@
 import json
 import ollama
 import httpx
+import os
+
 ollama_client = ollama.Client(
+    host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
     timeout=httpx.Timeout(120.0)
 )
-from reviewer import review_code
 
 
 def ai_review_code(changed_files):
@@ -117,7 +119,7 @@ If no genuine vulnerability exists:
 
         # STEP 4: Send code to Ollama
         try:
-            response = ollama.chat(
+            response =  ollama_client.chat(
                 model="qwen2.5-coder:3b",
                 messages=[
                     {
