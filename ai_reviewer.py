@@ -1,8 +1,13 @@
+
 import json
 import ollama
 import httpx
 import os
 
+from reviewer import review_code
+
+
+# Configure Ollama client
 ollama_client = ollama.Client(
     host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
     timeout=httpx.Timeout(120.0)
@@ -10,6 +15,15 @@ ollama_client = ollama.Client(
 
 
 def ai_review_code(changed_files):
+    """
+    Hybrid AI code reviewer.
+
+    1. Runs rule-based security checks.
+    2. Runs AI analysis using Ollama.
+    3. Combines findings.
+    4. Maps AI findings to added lines.
+    5. Avoids duplicate findings.
+    """
 
     findings = []
 
@@ -24,7 +38,7 @@ def ai_review_code(changed_files):
             findings.extend(rule_result)
 
     except Exception as e:
-        print(f"Rule-based review error: {e}")
+        print(f"Rule-based review error: {e}", flush=True)
 
     # STEP 2: AI review
     for file in changed_files:
@@ -38,6 +52,7 @@ def ai_review_code(changed_files):
         added_lines = []
         current_line = None
 
+        # STEP 3: Extract newly added lines
         for line in patch.splitlines():
 
             if line.startswith("@@"):
@@ -66,7 +81,7 @@ def ai_review_code(changed_files):
 
         print(f"AI reviewing {filename}...", flush=True)
 
-        # STEP 3: AI prompt
+        # STEP 4: Build AI prompt
         prompt = f"""
 You are an expert Python security code reviewer.
 
@@ -115,11 +130,9 @@ If no genuine vulnerability exists:
 {{"findings": []}}
 """
 
-        # STEP 4: Send code to Ollama
-
-        # STEP 4: Send code to Ollama
+        # STEP 5: Send code to Ollama
         try:
-            response =  ollama_client.chat(
+            response = ollama_client.chat(
                 model="qwen2.5-coder:3b",
                 messages=[
                     {
@@ -137,7 +150,6 @@ If no genuine vulnerability exists:
 
             ai_result = json.loads(raw_response)
 
-
             if not isinstance(ai_result, dict):
                 continue
 
@@ -146,15 +158,13 @@ If no genuine vulnerability exists:
             if not isinstance(ai_findings, list):
                 continue
 
-            # STEP 5: Map AI findings to changed lines
+            # STEP 6: Map AI findings to changed lines
             for finding in ai_findings:
 
                 if not isinstance(finding, dict):
                     continue
 
-                affected_code = finding.get(
-                    "affected_code", ""
-                )
+                affected_code = finding.get("affected_code", "")
 
                 if not isinstance(affected_code, str):
                     continue
@@ -166,7 +176,7 @@ If no genuine vulnerability exists:
                     if affected_code and affected_code in item["code"]
                 ]
 
-                # Do not publish findings without a matching line
+                # Ignore findings that cannot be mapped
                 if not matching_lines:
                     print(
                         f"Could not map AI finding in {filename}",
@@ -182,18 +192,16 @@ If no genuine vulnerability exists:
                     findings.append(finding)
 
         except json.JSONDecodeError as e:
-
             print(
                 f"AI JSON error for {filename}: {e}",
                 flush=True
             )
 
         except Exception as e:
-
             print(
                 f"AI review error for {filename}: {e}",
                 flush=True
             )
 
-    # STEP 6: Return findings
+    # STEP 7: Return combined findings
     return findings
