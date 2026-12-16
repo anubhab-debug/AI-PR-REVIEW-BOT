@@ -50,21 +50,83 @@ def publish_review_comments(pull, review_result):
 
         for finding in findings:
 
-            severity = finding.get("severity", "UNKNOWN")
+            if not isinstance(finding, dict):
+                logger.warning("Skipping invalid finding")
+                continue
+
+            severity = str(finding.get("severity", "UNKNOWN")).upper()
             issue = finding.get("issue", "Code issue")
-            risk_score = finding.get("risk_score", "N/A")
+
             code = finding.get(
                 "code",
                 finding.get("affected_code", "Not available")
             )
+
             explanation = finding.get(
                 "explanation",
                 "No explanation provided."
             )
+
             suggested_fix = finding.get(
                 "suggested_fix",
                 "No suggested fix provided."
             )
+
+            file_path = finding.get(
+                "file",
+                finding.get("filename")
+            )
+
+            line_number = finding.get("line_number")
+
+            # Validate severity
+            if severity not in ["HIGH", "MEDIUM", "LOW"]:
+                logger.warning("Skipping invalid severity")
+                continue
+
+            # Validate risk score
+            risk_score = finding.get("risk_score")
+
+            # AI findings may not contain risk_score.
+            # Assign a default based on severity.
+            if risk_score is None:
+                risk_score = {
+                    "HIGH": 75,
+                    "MEDIUM": 50,
+                    "LOW": 25
+                }[severity]
+
+            if (
+                not isinstance(risk_score, int)
+                or isinstance(risk_score, bool)
+                or not 0 <= risk_score <= 100
+            ):
+                logger.warning("Skipping invalid risk score")
+                continue
+
+            # Validate file and line
+            if (
+                not isinstance(file_path, str)
+                or not file_path.strip()
+                or not isinstance(line_number, int)
+                or isinstance(line_number, bool)
+                or line_number < 1
+            ):
+                logger.warning("Skipping invalid file or line number")
+                continue
+
+            # Validate finding text
+            if not all(
+                isinstance(value, str) and value.strip()
+                for value in [
+                    issue,
+                    code,
+                    explanation,
+                    suggested_fix
+                ]
+            ):
+                logger.warning("Skipping incomplete finding")
+                continue
 
             comment_body = (
                 f"## {severity} Severity\n\n"
@@ -76,19 +138,6 @@ def publish_review_comments(pull, review_result):
                 f"**Suggested fix:**\n{suggested_fix}\n\n"
                 f"{BOT_MARKER}"
             )
-
-            file_path = finding.get(
-                "file",
-                finding.get("filename")
-            )
-
-            line_number = finding.get("line_number")
-
-            if not file_path or not isinstance(line_number, int):
-                logger.warning(
-                    "Skipping finding with missing file or line number"
-                )
-                continue
 
             comments.append({
                 "path": file_path,

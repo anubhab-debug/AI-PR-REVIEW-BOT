@@ -173,6 +173,12 @@ async def github_webhook(
         )
 
     action = payload.get("action")
+    if not isinstance(action, str):
+        logger.warning("Webhook rejected: Invalid action")
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid webhook action"
+        )
 
     # Process relevant PR actions
     if action not in ["opened", "synchronize", "reopened"]:

@@ -1,7 +1,9 @@
-
 import json
 import ollama
-
+import httpx
+ollama_client = ollama.Client(
+    timeout=httpx.Timeout(120.0)
+)
 from reviewer import review_code
 
 
@@ -112,8 +114,9 @@ If no genuine vulnerability exists:
 """
 
         # STEP 4: Send code to Ollama
-        try:
 
+        # STEP 4: Send code to Ollama
+        try:
             response = ollama.chat(
                 model="qwen2.5-coder:3b",
                 messages=[
@@ -123,7 +126,7 @@ If no genuine vulnerability exists:
                     }
                 ],
                 format="json",
-                options={"temperature": 0}
+                options={"temperature": 0},
             )
 
             raw_response = response.message.content.strip()
@@ -131,6 +134,7 @@ If no genuine vulnerability exists:
             print("RAW AI RESPONSE:", raw_response, flush=True)
 
             ai_result = json.loads(raw_response)
+
 
             if not isinstance(ai_result, dict):
                 continue
