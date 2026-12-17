@@ -1,29 +1,162 @@
 
 import json
-import ollama
-import httpx
+import logging
 import os
+import httpx
+import ollama
 
 from reviewer import review_code
 
+logger = logging.getLogger(__name__)
 
-# Configure Ollama client
+MODEL_NAME = "qwen2.5-coder:3b"
+
+SEVERITY_SCORES = {
+    "CRITICAL": 100,
+    "HIGH": 75,
+    "MEDIUM": 50,
+    "LOW": 25,
+}
+
 ollama_client = ollama.Client(
     host=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
-    timeout=httpx.Timeout(120.0)
+    timeout=httpx.Timeout(120.0),
 )
 
 
-def ai_review_code(changed_files):
-    """
-    Hybrid AI code reviewer.
+def extract_added_lines(patch):
+    """Extract added lines and their new line numbers from a GitHub patch."""
 
-    1. Runs rule-based security checks.
-    2. Runs AI analysis using Ollama.
-    3. Combines findings.
-    4. Maps AI findings to added lines.
-    5. Avoids duplicate findings.
-    """
+    added_lines = []
+    current_line = None
+
+    if not patch:
+        return added_lines
+
+    for line in patch.splitlines():
+
+        if line.startswith("@@"):
+            try:
+                new_part = line.split("+")[1].split(" ")[0]
+                current_line = int(new_part.split(",")[0])
+            except (IndexError, ValueError):
+                current_line = None
+
+            continue
+
+        if line.startswith("+++"):
+            continue
+
+        if line.startswith("---"):
+            continue
+
+        if line.startswith("+"):
+            if current_line is not None:
+                added_lines.append({
+                    "line_number": current_line,
+                    "code": line[1:],
+                })
+
+                current_line += 1
+
+        elif line.startswith("-"):
+            continue
+
+        else:
+            if current_line is not None:
+                current_line += 1
+
+    return added_lines
+
+
+def build_prompt(added_code):
+
+    return f"""
+You are an expert Python security code reviewer.
+
+Analyze ONLY the added code below.
+
+Find genuine security vulnerabilities and bugs.
+
+Return ONLY valid JSON in this exact structure:
+
+{{
+    "findings": [
+        {{
+            "severity": "HIGH",
+            "issue": "SQL Injection",
+            "affected_code": "exact vulnerable code",
+            "explanation": "Explain clearly why this code is vulnerable.",
+            "suggested_fix": "Provide a safe corrected approach."
+        }}
+    ]
+}}
+
+STRICT RULES:
+1. Always include all five fields.
+2. Never leave any field empty.
+3. affected_code must be copied from the supplied code.
+4. Do not invent vulnerabilities.
+5. If no genuine issue exists, return {{"findings": []}}.
+6. Return valid JSON only. No Markdown.
+
+ADDED CODE:
+{added_code}
+"""
+
+
+
+def validate_finding(finding):
+
+    if not isinstance(finding, dict):
+        return None
+
+    severity = finding.get("severity")
+    issue = finding.get("issue")
+    affected_code = finding.get("affected_code")
+
+    if not isinstance(severity, str):
+        return None
+
+    severity = severity.strip().upper()
+
+    if severity not in SEVERITY_SCORES:
+        return None
+
+    if not isinstance(issue, str) or not issue.strip():
+        return None
+
+    if not isinstance(affected_code, str) or not affected_code.strip():
+        return None
+
+    explanation = finding.get("explanation")
+    suggested_fix = finding.get("suggested_fix")
+
+    # Clearly identify missing AI-generated details.
+    if not isinstance(explanation, str) or not explanation.strip():
+        explanation = (
+            "The AI identified this potential issue but did not "
+            "provide an explanation. Manual verification is required."
+        )
+
+    if not isinstance(suggested_fix, str) or not suggested_fix.strip():
+        suggested_fix = (
+            "No AI-generated fix was provided. Review the affected "
+            "code and apply an appropriate secure correction."
+        )
+
+    return {
+        "severity": severity,
+        "issue": issue.strip(),
+        "affected_code": affected_code.strip(),
+        "explanation": explanation.strip(),
+        "suggested_fix": suggested_fix.strip(),
+        "risk_score": SEVERITY_SCORES[severity],
+    }
+
+
+def ai_review_code(changed_files):
+    """Combine rule-based and Ollama-powered code review."""
 
     findings = []
 
@@ -32,176 +165,114 @@ def ai_review_code(changed_files):
         rule_result = review_code(changed_files)
 
         if isinstance(rule_result, dict):
-            findings.extend(rule_result.get("findings", []))
-
+            rule_findings = rule_result.get("findings", [])
         elif isinstance(rule_result, list):
-            findings.extend(rule_result)
+            rule_findings = rule_result
+        else:
+            rule_findings = []
 
-    except Exception as e:
-        print(f"Rule-based review error: {e}", flush=True)
+        if isinstance(rule_findings, list):
+            findings.extend(rule_findings)
 
-    # STEP 2: AI review
-    for file in changed_files:
+    except Exception:
+        logger.exception("Rule-based review failed")
 
-        filename = file.get("filename", "Unknown file")
-        patch = file.get("patch") or ""
+    # STEP 2: AI-powered review
+    for changed_file in changed_files:
 
-        if not patch:
+        filename = changed_file.get("filename", "unknown")
+        patch = changed_file.get("patch", "")
+
+        added_lines = extract_added_lines(patch)
+
+        if not added_lines:
             continue
-
-        added_lines = []
-        current_line = None
-
-        # STEP 3: Extract newly added lines
-        for line in patch.splitlines():
-
-            if line.startswith("@@"):
-                header = line.split(" ")[2]
-                current_line = int(header.split(",")[0][1:])
-
-            elif line.startswith("+") and not line.startswith("+++"):
-                added_lines.append({
-                    "line_number": current_line,
-                    "code": line[1:]
-                })
-                current_line += 1
-
-            elif line.startswith("-") and not line.startswith("---"):
-                continue
-
-            elif current_line is not None:
-                current_line += 1
 
         added_code = "\n".join(
             item["code"] for item in added_lines
         )
 
-        if not added_code.strip():
-            continue
+        prompt = build_prompt(added_code)
 
-        print(f"AI reviewing {filename}...", flush=True)
-
-        # STEP 4: Build AI prompt
-        prompt = f"""
-You are an expert Python security code reviewer.
-
-Analyze ONLY the newly added Python code below.
-
-CODE:
-{added_code}
-
-Identify REAL and demonstrable security vulnerabilities.
-
-Check for:
-1. SQL Injection.
-2. Hardcoded secrets.
-3. Unsafe eval() and exec().
-4. Insecure input handling.
-5. Other clear security vulnerabilities.
-
-IMPORTANT:
-- Function parameters are NOT automatically untrusted.
-- Do not invent vulnerabilities.
-- Report only demonstrable issues.
-- Do not report theoretical problems.
-- Do not generate findings merely to fill the response.
-
-SEVERITY:
-- HIGH: Serious security vulnerability.
-- MEDIUM: Meaningful security weakness.
-- LOW: Minor but demonstrable security issue.
-
-Return ONLY valid JSON:
-
-{{
-    "findings": [
-        {{
-            "severity": "HIGH",
-            "issue": "SQL Injection",
-            "affected_code": "problematic code",
-            "explanation": "Why this is vulnerable",
-            "suggested_fix": "How to fix it"
-        }}
-    ]
-}}
-
-If no genuine vulnerability exists:
-
-{{"findings": []}}
-"""
-
-        # STEP 5: Send code to Ollama
         try:
             response = ollama_client.chat(
-                model="qwen2.5-coder:3b",
+                model=MODEL_NAME,
                 messages=[
                     {
                         "role": "user",
-                        "content": prompt
+                        "content": prompt,
                     }
                 ],
                 format="json",
-                options={"temperature": 0},
+                options={
+                    "temperature": 0,
+                },
             )
 
             raw_response = response.message.content.strip()
 
-            print("RAW AI RESPONSE:", raw_response, flush=True)
+            logger.warning("Raw AI response: %s", raw_response)
 
             ai_result = json.loads(raw_response)
 
             if not isinstance(ai_result, dict):
+                logger.warning("Invalid AI response format for %s", filename)
                 continue
 
             ai_findings = ai_result.get("findings", [])
 
             if not isinstance(ai_findings, list):
+                logger.warning("AI findings must be a list for %s", filename)
                 continue
 
-            # STEP 6: Map AI findings to changed lines
             for finding in ai_findings:
 
-                if not isinstance(finding, dict):
-                    continue
+                validated = validate_finding(finding)
 
-                affected_code = finding.get("affected_code", "")
-
-                if not isinstance(affected_code, str):
-                    continue
-
-                affected_code = affected_code.strip()
-
-                matching_lines = [
-                    item for item in added_lines
-                    if affected_code and affected_code in item["code"]
-                ]
-
-                # Ignore findings that cannot be mapped
-                if not matching_lines:
-                    print(
-                        f"Could not map AI finding in {filename}",
-                        flush=True
+                if validated is None:
+                    logger.warning(
+                        "Discarded invalid AI finding in %s",
+                        filename,
                     )
                     continue
 
-                finding["filename"] = filename
-                finding["file"] = filename
-                finding["line_number"] = matching_lines[0]["line_number"]
+                # Match affected code to an added line.
+                matched_line = None
 
-                if finding not in findings:
-                    findings.append(finding)
+                for item in added_lines:
+                    if (
+                        validated["affected_code"] in item["code"]
+                        or item["code"] in validated["affected_code"]
+                    ):
+                        matched_line = item["line_number"]
+                        break
 
-        except json.JSONDecodeError as e:
-            print(
-                f"AI JSON error for {filename}: {e}",
-                flush=True
-            )
+                if matched_line is None:
+                    logger.warning(
+                        "Could not match AI finding to added code in %s",
+                        filename,
+                    )
+                    continue
 
-        except Exception as e:
-            print(
-                f"AI review error for {filename}: {e}",
-                flush=True
-            )
+                validated["filename"] = filename
+                validated["file"] = filename
+                validated["line_number"] = matched_line
 
-    # STEP 7: Return combined findings
+                # Avoid duplicate findings.
+                duplicate = any(
+                    existing.get("filename", existing.get("file")) == filename
+                    and existing.get("issue") == validated["issue"]
+                    and existing.get("line_number") == matched_line
+                    for existing in findings
+                )
+
+                if not duplicate:
+                    findings.append(validated)
+
+        except json.JSONDecodeError:
+            logger.exception("Ollama returned invalid JSON for %s", filename)
+
+        except Exception:
+            logger.exception("AI review failed for %s", filename)
+
     return findings
